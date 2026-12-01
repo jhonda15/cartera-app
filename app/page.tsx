@@ -8,7 +8,7 @@ import {
   Pencil, CheckCircle, History, Calendar, CreditCard, Search, Building2,
   Menu, X, LayoutDashboard, Users, Receipt, ShoppingBag, Phone, MessageCircle,
   TrendingDown, ArrowUpRight, DollarSign, ChevronRight, Edit2, ShieldAlert,
-  ShieldCheck, Power, RefreshCw
+  ShieldCheck, Power, RefreshCw, Wallet, ArrowUpCircle, ArrowDownCircle
 } from 'lucide-react';
 
 import AbonoModal from '@/components/AbonoModal';
@@ -17,6 +17,7 @@ import NuevoClienteModal from '@/components/NuevoClienteModal';
 import NuevoProductoModal from '@/components/NuevoProductoModal';
 import EditarVentaModal from '@/components/EditarVentaModal';
 import HistorialAbonosModal from '@/components/HistorialAbonosModal';
+import MovimientoCajaModal, { TipoMovimientoCaja } from '@/components/MovimientoCajaModal';
 
 interface Sale {
   id: string;
@@ -65,7 +66,19 @@ interface EmpresaSaaS {
   created_at: string;
 }
 
-type TabType = 'dashboard' | 'debtors' | 'payments' | 'products' | 'superadmin';
+interface MovimientoCaja {
+  id: string;
+  tipo: string;
+  naturaleza: 'ingreso' | 'egreso';
+  monto: number;
+  metodo_pago: string;
+  descripcion: string | null;
+  fecha: string;
+  referencia_payment_id: string | null;
+  created_at: string;
+}
+
+type TabType = 'dashboard' | 'debtors' | 'payments' | 'cashflow' | 'products' | 'superadmin';
 
 export default function DashboardPage() {
   const [pendingSales, setPendingSales] = useState<Sale[]>([]);
@@ -92,6 +105,12 @@ export default function DashboardPage() {
 
   // Productos
   const [productsList, setProductsList] = useState<Product[]>([]);
+
+  // Caja y Flujo de Capital
+  const [movimientosCaja, setMovimientosCaja] = useState<MovimientoCaja[]>([]);
+  const [cajaFilter, setCajaFilter] = useState<'all' | 'ingreso' | 'egreso'>('all');
+  const [isCajaModalOpen, setIsCajaModalOpen] = useState(false);
+  const [cajaModalInitialTipo, setCajaModalInitialTipo] = useState<TipoMovimientoCaja>('compra_mercancia');
 
   // Modales
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
@@ -210,6 +229,18 @@ export default function DashboardPage() {
           const total = fallbackPayments.reduce((acc, curr) => acc + Number(curr.amount || 0), 0);
           setTotalCollected(total);
         }
+      }
+
+      // 3. Cargar Movimientos de Caja (Capital, Compras, Gastos, Abonos)
+      const { data: cajaData, error: cajaErr } = await supabase
+        .from('movimientos_caja')
+        .select('id, tipo, naturaleza, monto, metodo_pago, descripcion, fecha, referencia_payment_id, created_at')
+        .is('deleted_at', null)
+        .order('fecha', { ascending: false })
+        .order('created_at', { ascending: false });
+
+      if (!cajaErr && cajaData) {
+        setMovimientosCaja(cajaData as MovimientoCaja[]);
       }
     } catch (err) {
       console.error('Error cargando datos del dashboard:', err);
@@ -374,6 +405,40 @@ export default function DashboardPage() {
     setIsProductoModalOpen(true);
   };
 
+  const openCajaModal = (tipo: TipoMovimientoCaja) => {
+    setCajaModalInitialTipo(tipo);
+    setIsCajaModalOpen(true);
+  };
+
+  const handleAnularMovimientoCaja = async (mov: MovimientoCaja) => {
+    if (userRole !== 'admin' && !isSuperAdmin) {
+      alert('Solo los administradores pueden anular movimientos de caja.');
+      return;
+    }
+
+    if (mov.referencia_payment_id) {
+      alert('Este ingreso proviene de un abono de cliente. Para anularlo, hazlo desde el Historial de Abonos para que el saldo del cliente también se actualice.');
+      return;
+    }
+
+    if (!window.confirm(`¿Deseas anular este movimiento de $${Number(mov.monto).toLocaleString('es-CO')}?`)) return;
+
+    const { error: rpcErr } = await supabase.rpc('anular_movimiento_caja_seguro', {
+      p_movimiento_id: mov.id,
+      p_empresa_id: empresaId || null,
+      p_motivo: 'Anulado desde módulo de Caja',
+    });
+
+    if (rpcErr) {
+      await supabase
+        .from('movimientos_caja')
+        .update({ deleted_at: new Date().toISOString() })
+        .eq('id', mov.id);
+    }
+
+    fetchDashboardData();
+  };
+
   // Filtrado de pendientes en tiempo real
   const filteredPendingSales = pendingSales.filter((sale) => {
     const query = searchTerm.toLowerCase().trim();
@@ -386,11 +451,37 @@ export default function DashboardPage() {
 
   const totalPending = pendingSales.reduce((acc, sale) => acc + Number(sale.balance_due), 0);
 
+  // Cálculos de Capital de Trabajo y Caja Disponible
+  const totalIngresosCaja = movimientosCaja
+    .filter((m) => m.naturaleza === 'ingreso')
+    .reduce((acc, m) => acc + Number(m.monto || 0), 0);
+  const totalEgresosCaja = movimientosCaja
+    .filter((m) => m.naturaleza === 'egreso')
+    .reduce((acc, m) => acc + Number(m.monto || 0), 0);
+  const dineroDisponible = totalIngresosCaja - totalEgresosCaja;
+
+  const totalCapitalInvertido = movimientosCaja
+    .filter((m) => m.tipo === 'capital_inicial' || m.tipo === 'inyeccion_capital')
+    .reduce((acc, m) => acc + Number(m.monto || 0), 0);
+  const totalComprasMercancia = movimientosCaja
+    .filter((m) => m.tipo === 'compra_mercancia')
+    .reduce((acc, m) => acc + Number(m.monto || 0), 0);
+
+  const efectivoDisponible = movimientosCaja
+    .filter((m) => m.metodo_pago === 'efectivo')
+    .reduce((acc, m) => acc + (m.naturaleza === 'ingreso' ? Number(m.monto || 0) : -Number(m.monto || 0)), 0);
+  const digitalDisponible = dineroDisponible - efectivoDisponible;
+
+  const filteredMovimientos = movimientosCaja.filter((m) =>
+    cajaFilter === 'all' ? true : m.naturaleza === cajaFilter
+  );
+
   const getTabTitle = () => {
     switch (activeTab) {
       case 'dashboard': return 'Resumen General';
       case 'debtors': return 'Cobros y Deudores';
       case 'payments': return 'Historial de Abonos';
+      case 'cashflow': return 'Caja y Capital';
       case 'products': return 'Catálogo de Productos';
       case 'superadmin': return 'Gestión SaaS (Empresas)';
       default: return 'Cartera App';
@@ -529,6 +620,21 @@ export default function DashboardPage() {
           </button>
 
           <button
+            onClick={() => { setActiveTab('cashflow'); setIsSidebarOpen(false); }}
+            className={`w-full flex items-center justify-between px-3.5 py-3 rounded-xl font-semibold text-sm transition ${
+              activeTab === 'cashflow'
+                ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <div className="flex items-center space-x-3">
+              <Wallet className="w-5 h-5" />
+              <span>Caja y Capital</span>
+            </div>
+            <ChevronRight className={`w-4 h-4 opacity-50 ${activeTab === 'cashflow' ? 'text-white' : ''}`} />
+          </button>
+
+          <button
             onClick={() => { setActiveTab('products'); setIsSidebarOpen(false); }}
             className={`w-full flex items-center justify-between px-3.5 py-3 rounded-xl font-semibold text-sm transition ${
               activeTab === 'products'
@@ -589,6 +695,13 @@ export default function DashboardPage() {
             >
               <UserPlus className="w-4 h-4 text-emerald-600" />
               <span>Registrar Nuevo Cliente</span>
+            </button>
+            <button
+              onClick={() => { openCajaModal('compra_mercancia'); setIsSidebarOpen(false); }}
+              className="w-full flex items-center space-x-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-amber-700 bg-amber-50 hover:bg-amber-100 transition"
+            >
+              <Wallet className="w-4 h-4 text-amber-600" />
+              <span>Compra / Capital Caja</span>
             </button>
           </div>
         </nav>
@@ -658,8 +771,33 @@ export default function DashboardPage() {
             <div className="space-y-5 animate-in fade-in duration-200">
               
               {/* Tarjetas Principales de Métricas */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                 
+                {/* Dinero Disponible Hoy en Caja */}
+                <div 
+                  onClick={() => setActiveTab('cashflow')}
+                  className="bg-white p-5 rounded-2xl border border-indigo-200 shadow-xs hover:border-indigo-400 transition cursor-pointer relative overflow-hidden group"
+                >
+                  <div className="flex justify-between items-start">
+                    <div>
+                      <p className="text-xs font-bold text-indigo-700 uppercase tracking-wider">Dinero Disponible Hoy</p>
+                      <h3 className={`text-2xl font-extrabold mt-1.5 ${dineroDisponible >= 0 ? 'text-slate-900' : 'text-red-600'}`}>
+                        ${dineroDisponible.toLocaleString('es-CO')}
+                      </h3>
+                      <p className="text-[11px] text-slate-500 font-medium mt-1">
+                        Efectivo: ${efectivoDisponible.toLocaleString('es-CO')} • Digital: ${digitalDisponible.toLocaleString('es-CO')}
+                      </p>
+                    </div>
+                    <div className="p-2.5 bg-indigo-50 text-indigo-600 rounded-xl group-hover:scale-105 transition">
+                      <Wallet className="w-5 h-5" />
+                    </div>
+                  </div>
+                  <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] font-semibold text-indigo-600">
+                    <span>Ver flujo de caja</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </div>
+                </div>
+
                 {/* Saldo Pendiente por Cobrar */}
                 <div 
                   onClick={() => setActiveTab('debtors')}
@@ -667,8 +805,8 @@ export default function DashboardPage() {
                 >
                   <div className="flex justify-between items-start">
                     <div>
-                      <p className="text-xs font-bold text-red-600 uppercase tracking-wider">Por Cobrar (Pendiente)</p>
-                      <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1.5">
+                      <p className="text-xs font-bold text-red-600 uppercase tracking-wider">En la Calle (Por Cobrar)</p>
+                      <h3 className="text-2xl font-extrabold text-slate-900 mt-1.5">
                         ${totalPending.toLocaleString('es-CO')}
                       </h3>
                       <p className="text-xs text-slate-500 font-medium mt-1">
@@ -685,15 +823,15 @@ export default function DashboardPage() {
                   </div>
                 </div>
 
-                {/* Total Cobrado en Caja Real */}
+                {/* Total Cobrado */}
                 <div 
                   onClick={() => setActiveTab('payments')}
                   className="bg-white p-5 rounded-2xl border border-emerald-100 shadow-xs hover:border-emerald-300 transition cursor-pointer relative overflow-hidden group"
                 >
                   <div className="flex justify-between items-start">
                     <div>
-                      <p className="text-xs font-bold text-emerald-600 uppercase tracking-wider">Caja Real (Total Cobrado)</p>
-                      <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1.5">
+                      <p className="text-xs font-bold text-emerald-600 uppercase tracking-wider">Abonos Cobrados</p>
+                      <h3 className="text-2xl font-extrabold text-slate-900 mt-1.5">
                         ${totalCollected.toLocaleString('es-CO')}
                       </h3>
                       <p className="text-xs text-slate-500 font-medium mt-1">
@@ -710,25 +848,27 @@ export default function DashboardPage() {
                   </div>
                 </div>
 
-                {/* Catálogo de Productos */}
+                {/* Compras y Surtido */}
                 <div 
-                  onClick={() => setActiveTab('products')}
-                  className="bg-white p-5 rounded-2xl border border-blue-100 shadow-xs hover:border-blue-300 transition cursor-pointer relative overflow-hidden group sm:col-span-2 lg:col-span-1"
+                  onClick={() => setActiveTab('cashflow')}
+                  className="bg-white p-5 rounded-2xl border border-amber-100 shadow-xs hover:border-amber-300 transition cursor-pointer relative overflow-hidden group"
                 >
                   <div className="flex justify-between items-start">
                     <div>
-                      <p className="text-xs font-bold text-blue-600 uppercase tracking-wider">Inventario & Catálogo</p>
-                      <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1.5">
-                        {productsList.length} <span className="text-lg font-semibold text-slate-500">items</span>
+                      <p className="text-xs font-bold text-amber-600 uppercase tracking-wider">Compras / Surtido</p>
+                      <h3 className="text-2xl font-extrabold text-slate-900 mt-1.5">
+                        ${totalComprasMercancia.toLocaleString('es-CO')}
                       </h3>
-                      <p className="text-xs text-slate-500 font-medium mt-1">Precios, costos y fotos</p>
+                      <p className="text-xs text-slate-500 font-medium mt-1">
+                        Base capital: ${totalCapitalInvertido.toLocaleString('es-CO')}
+                      </p>
                     </div>
-                    <div className="p-2.5 bg-blue-50 text-blue-600 rounded-xl group-hover:scale-105 transition">
+                    <div className="p-2.5 bg-amber-50 text-amber-600 rounded-xl group-hover:scale-105 transition">
                       <ShoppingBag className="w-5 h-5" />
                     </div>
                   </div>
-                  <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] font-semibold text-blue-600">
-                    <span>Ver catálogo</span>
+                  <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] font-semibold text-amber-600">
+                    <span>Registrar compra</span>
                     <ArrowUpRight className="w-3.5 h-3.5" />
                   </div>
                 </div>
@@ -737,9 +877,9 @@ export default function DashboardPage() {
 
               {/* Acciones Rápidas Táctiles (Mobile-First) */}
               <div className="bg-gradient-to-r from-blue-600 to-indigo-700 text-white rounded-2xl p-5 shadow-md shadow-blue-500/10">
-                <h3 className="font-bold text-sm">Cobro & Ventas Rápidas</h3>
-                <p className="text-xs text-blue-100 mt-0.5 mb-3">Registra ventas a crédito o nuevos clientes en segundos</p>
-                <div className="grid grid-cols-2 gap-2.5">
+                <h3 className="font-bold text-sm">Cobro, Ventas y Caja Rápida</h3>
+                <p className="text-xs text-blue-100 mt-0.5 mb-3">Registra ventas a crédito, nuevos clientes o compras de mercancía</p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <button
                     onClick={() => setIsVentaModalOpen(true)}
                     className="flex items-center justify-center space-x-1.5 bg-white text-blue-700 py-2.5 px-3 rounded-xl font-bold text-xs hover:bg-blue-50 transition"
@@ -753,6 +893,13 @@ export default function DashboardPage() {
                   >
                     <UserPlus className="w-4 h-4 text-white" />
                     <span>Nuevo Cliente</span>
+                  </button>
+                  <button
+                    onClick={() => openCajaModal('compra_mercancia')}
+                    className="flex items-center justify-center space-x-1.5 bg-amber-500 hover:bg-amber-600 text-white py-2.5 px-3 rounded-xl font-bold text-xs shadow-xs transition"
+                  >
+                    <Wallet className="w-4 h-4 text-white" />
+                    <span>Compra / Capital</span>
                   </button>
                 </div>
               </div>
@@ -1023,6 +1170,182 @@ export default function DashboardPage() {
           )}
 
           {/* -------------------------------------------------------------------
+              PESTAÑA 3B: CAJA Y CAPITAL (INGRESOS, COMPRAS Y REINVERSIONES)
+          -------------------------------------------------------------------- */}
+          {activeTab === 'cashflow' && (
+            <div className="space-y-4 animate-in fade-in duration-200">
+
+              {/* Tarjeta Principal de Dinero Disponible */}
+              <div className="bg-gradient-to-br from-indigo-700 to-blue-900 text-white p-5 rounded-2xl shadow-md space-y-4">
+                <div className="flex justify-between items-start">
+                  <div>
+                    <p className="text-xs uppercase font-bold text-indigo-200 tracking-wider">
+                      Dinero Disponible Hoy (En Caja)
+                    </p>
+                    <h3 className="text-3xl font-black mt-1">
+                      ${dineroDisponible.toLocaleString('es-CO')}
+                    </h3>
+                    <p className="text-xs text-indigo-100 mt-1">
+                      Efectivo: <strong>${efectivoDisponible.toLocaleString('es-CO')}</strong> • Nequi/Bancos: <strong>${digitalDisponible.toLocaleString('es-CO')}</strong>
+                    </p>
+                  </div>
+                  <div className="p-3 bg-white/10 rounded-2xl">
+                    <Wallet className="w-7 h-7 text-white" />
+                  </div>
+                </div>
+
+                {/* Desglose del Ciclo */}
+                <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/15 text-center">
+                  <div>
+                    <span className="text-[10px] text-indigo-200 block uppercase font-semibold">Capital Base</span>
+                    <span className="font-bold text-xs sm:text-sm">${totalCapitalInvertido.toLocaleString('es-CO')}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-emerald-300 block uppercase font-semibold">+ Entradas</span>
+                    <span className="font-bold text-xs sm:text-sm text-emerald-300">${totalIngresosCaja.toLocaleString('es-CO')}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-amber-300 block uppercase font-semibold">- Compras/Salidas</span>
+                    <span className="font-bold text-xs sm:text-sm text-amber-300">${totalEgresosCaja.toLocaleString('es-CO')}</span>
+                  </div>
+                </div>
+
+                {/* Botones de Acción Rápida de Caja */}
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    onClick={() => openCajaModal('compra_mercancia')}
+                    className="flex items-center justify-center space-x-1.5 py-2.5 px-3 bg-amber-500 hover:bg-amber-600 text-white rounded-xl font-bold text-xs shadow-xs transition"
+                  >
+                    <ArrowDownCircle className="w-4 h-4" />
+                    <span>Registrar Compra / Gasto</span>
+                  </button>
+                  <button
+                    onClick={() => openCajaModal(totalCapitalInvertido === 0 ? 'capital_inicial' : 'inyeccion_capital')}
+                    className="flex items-center justify-center space-x-1.5 py-2.5 px-3 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl font-bold text-xs shadow-xs transition"
+                  >
+                    <ArrowUpCircle className="w-4 h-4" />
+                    <span>{totalCapitalInvertido === 0 ? 'Fijar Capital Inicial' : 'Ingresar Capital'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Aviso amigable si aún no registra su capital inicial */}
+              {totalCapitalInvertido === 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-bold text-amber-900">¿Con cuánto dinero arrancaste tu negocio?</p>
+                    <p className="text-[11px] text-amber-700">
+                      Registra tu Capital Inicial para que la caja calcule exactamente cuánto te queda después de cada compra.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => openCajaModal('capital_inicial')}
+                    className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold shrink-0 transition"
+                  >
+                    + Fijar Base Inicial
+                  </button>
+                </div>
+              )}
+
+              {/* Filtros de Movimientos */}
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={() => setCajaFilter('all')}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                    cajaFilter === 'all' ? 'bg-slate-800 text-white' : 'bg-white text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  Todos ({movimientosCaja.length})
+                </button>
+                <button
+                  onClick={() => setCajaFilter('ingreso')}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                    cajaFilter === 'ingreso' ? 'bg-emerald-600 text-white' : 'bg-white text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  Entradas (+)
+                </button>
+                <button
+                  onClick={() => setCajaFilter('egreso')}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                    cajaFilter === 'egreso' ? 'bg-amber-600 text-white' : 'bg-white text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  Salidas / Compras (-)
+                </button>
+              </div>
+
+              {/* Lista Cronológica de Flujo de Dinero */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs divide-y divide-slate-100">
+                {filteredMovimientos.length === 0 ? (
+                  <div className="p-8 text-center text-slate-400 text-xs">
+                    No hay movimientos registrados en esta vista todavía.
+                  </div>
+                ) : (
+                  filteredMovimientos.map((mov) => {
+                    const esIngreso = mov.naturaleza === 'ingreso';
+                    const etiquetaTipo: Record<string, string> = {
+                      capital_inicial: 'Capital Inicial',
+                      inyeccion_capital: 'Inyección Capital',
+                      abono_venta: 'Abono de Cliente',
+                      compra_mercancia: 'Compra Mercancía',
+                      gasto_operativo: 'Gasto Operativo',
+                      retiro: 'Retiro',
+                    };
+
+                    return (
+                      <div key={mov.id} className="p-4 flex items-center justify-between hover:bg-slate-50 transition">
+                        <div className="flex items-start space-x-3 min-w-0 pr-2">
+                          <div className={`p-2 rounded-xl shrink-0 mt-0.5 ${
+                            esIngreso ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
+                          }`}>
+                            {esIngreso ? <ArrowUpCircle className="w-4 h-4" /> : <ArrowDownCircle className="w-4 h-4" />}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center space-x-2">
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                esIngreso ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                              }`}>
+                                {etiquetaTipo[mov.tipo] || mov.tipo}
+                              </span>
+                              <span className="text-[10px] uppercase font-semibold text-slate-400">
+                                {mov.metodo_pago}
+                              </span>
+                            </div>
+                            <p className="font-semibold text-slate-900 text-sm mt-1 truncate">
+                              {mov.descripcion || 'Movimiento registrado'}
+                            </p>
+                            <p className="text-[11px] text-slate-400 flex items-center space-x-1 mt-0.5">
+                              <Calendar className="w-3 h-3" />
+                              <span>{mov.fecha}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center space-x-2 shrink-0">
+                          <span className={`font-black text-base ${esIngreso ? 'text-emerald-600' : 'text-amber-600'}`}>
+                            {esIngreso ? '+' : '-'}${Number(mov.monto).toLocaleString('es-CO')}
+                          </span>
+                          {(userRole === 'admin' || isSuperAdmin) && !mov.referencia_payment_id && (
+                            <button
+                              onClick={() => handleAnularMovimientoCaja(mov)}
+                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition"
+                              title="Anular movimiento"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+            </div>
+          )}
+
+          {/* -------------------------------------------------------------------
               PESTAÑA 4: CATÁLOGO DE PRODUCTOS
           -------------------------------------------------------------------- */}
           {activeTab === 'products' && (
@@ -1264,7 +1587,7 @@ export default function DashboardPage() {
 
           <button
             onClick={() => setActiveTab('payments')}
-            className={`flex flex-col items-center justify-center w-16 py-1 rounded-xl transition ${
+            className={`flex flex-col items-center justify-center w-14 py-1 rounded-xl transition ${
               activeTab === 'payments' ? 'text-blue-600 font-bold' : 'text-slate-400 hover:text-slate-600'
             }`}
           >
@@ -1273,8 +1596,18 @@ export default function DashboardPage() {
           </button>
 
           <button
+            onClick={() => setActiveTab('cashflow')}
+            className={`flex flex-col items-center justify-center w-14 py-1 rounded-xl transition ${
+              activeTab === 'cashflow' ? 'text-blue-600 font-bold' : 'text-slate-400 hover:text-slate-600'
+            }`}
+          >
+            <Wallet className="w-5 h-5" />
+            <span className="text-[10px] mt-0.5">Caja</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab('products')}
-            className={`flex flex-col items-center justify-center w-16 py-1 rounded-xl transition ${
+            className={`flex flex-col items-center justify-center w-14 py-1 rounded-xl transition ${
               activeTab === 'products' ? 'text-blue-600 font-bold' : 'text-slate-400 hover:text-slate-600'
             }`}
           >
@@ -1288,6 +1621,13 @@ export default function DashboardPage() {
       {/* =========================================================================
           MODALES DE LA APLICACIÓN
       ========================================================================== */}
+      <MovimientoCajaModal
+        isOpen={isCajaModalOpen}
+        empresaId={empresaId}
+        initialTipo={cajaModalInitialTipo}
+        onClose={() => setIsCajaModalOpen(false)}
+        onSuccess={fetchDashboardData}
+      />
       {selectedSale && (
         <AbonoModal
           saleId={selectedSale.id}
