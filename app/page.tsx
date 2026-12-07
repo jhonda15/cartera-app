@@ -145,6 +145,8 @@ export default function DashboardPage() {
 
     setUserEmail(session.user.email || '');
 
+    let resolvedEmpresaId = '';
+
     try {
       const { data: profile, error: profileErr } = await supabase
         .from('profiles')
@@ -154,7 +156,10 @@ export default function DashboardPage() {
 
       if (!profileErr && profile) {
         if (profile.role) setUserRole(profile.role);
-        if (profile.empresa_id) setEmpresaId(profile.empresa_id);
+        if (profile.empresa_id) {
+          resolvedEmpresaId = profile.empresa_id;
+          setEmpresaId(profile.empresa_id);
+        }
 
         const empresaData: any = Array.isArray(profile.empresas) ? profile.empresas[0] : profile.empresas;
         if (empresaData) {
@@ -180,50 +185,70 @@ export default function DashboardPage() {
       console.warn('Error consultando perfil:', err);
     }
 
-    await fetchDashboardData();
-    await fetchProductsList();
+    await fetchDashboardData(resolvedEmpresaId);
+    await fetchProductsList(resolvedEmpresaId);
   };
 
-  const fetchDashboardData = async () => {
+  const fetchDashboardData = async (empIdOverride?: string) => {
     setLoading(true);
+    const activeEmpresaId = empIdOverride || empresaId;
+
     try {
-      // 1. Cargar Ventas Pendientes (excluyendo ventas anuladas/borradas lógicamente)
-      const { data: salesData, error: salesErr } = await supabase
+      // 1. Cargar Ventas Pendientes (filtrando por empresa_id y excluyendo anuladas)
+      let salesQuery = supabase
         .from('sales')
         .select('id, total_amount, balance_due, status, product_type, clients(full_name, phone)')
         .gt('balance_due', 0)
         .is('deleted_at', null)
         .order('balance_due', { ascending: false });
 
+      if (activeEmpresaId) {
+        salesQuery = salesQuery.eq('empresa_id', activeEmpresaId);
+      }
+
+      const { data: salesData, error: salesErr } = await salesQuery;
+
       if (!salesErr && salesData) {
         setPendingSales(salesData as unknown as Sale[]);
       } else {
-        // Fallback defensivo si la columna deleted_at no existe aún en la tabla
-        const { data: fallbackSales } = await supabase
+        let fallbackSalesQuery = supabase
           .from('sales')
           .select('id, total_amount, balance_due, status, product_type, clients(full_name, phone)')
           .gt('balance_due', 0)
           .order('balance_due', { ascending: false });
+        if (activeEmpresaId) {
+          fallbackSalesQuery = fallbackSalesQuery.eq('empresa_id', activeEmpresaId);
+        }
+        const { data: fallbackSales } = await fallbackSalesQuery;
         if (fallbackSales) setPendingSales(fallbackSales as unknown as Sale[]);
       }
 
-      // 2. Cargar Abonos Registrados (excluyendo abonos anulados)
-      const { data: paymentsData, error: paymentsErr } = await supabase
+      // 2. Cargar Abonos Registrados (filtrando por empresa_id y excluyendo anulados)
+      let paymentsQuery = supabase
         .from('payments')
         .select('id, amount, payment_method, payment_date, notes, sale_id, sales(clients(full_name))')
         .is('deleted_at', null)
         .order('payment_date', { ascending: false });
+
+      if (activeEmpresaId) {
+        paymentsQuery = paymentsQuery.eq('empresa_id', activeEmpresaId);
+      }
+
+      const { data: paymentsData, error: paymentsErr } = await paymentsQuery;
 
       if (!paymentsErr && paymentsData) {
         setAllPayments(paymentsData as unknown as GlobalPayment[]);
         const total = paymentsData.reduce((acc, curr) => acc + Number(curr.amount || 0), 0);
         setTotalCollected(total);
       } else {
-        // Fallback si deleted_at no existe aún
-        const { data: fallbackPayments } = await supabase
+        let fallbackPaymentsQuery = supabase
           .from('payments')
           .select('id, amount, payment_method, payment_date, notes, sale_id, sales(clients(full_name))')
           .order('payment_date', { ascending: false });
+        if (activeEmpresaId) {
+          fallbackPaymentsQuery = fallbackPaymentsQuery.eq('empresa_id', activeEmpresaId);
+        }
+        const { data: fallbackPayments } = await fallbackPaymentsQuery;
         if (fallbackPayments) {
           setAllPayments(fallbackPayments as unknown as GlobalPayment[]);
           const total = fallbackPayments.reduce((acc, curr) => acc + Number(curr.amount || 0), 0);
@@ -231,13 +256,19 @@ export default function DashboardPage() {
         }
       }
 
-      // 3. Cargar Movimientos de Caja (Capital, Compras, Gastos, Abonos)
-      const { data: cajaData, error: cajaErr } = await supabase
+      // 3. Cargar Movimientos de Caja (filtrando por empresa_id)
+      let cajaQuery = supabase
         .from('movimientos_caja')
         .select('id, tipo, naturaleza, monto, metodo_pago, descripcion, fecha, referencia_payment_id, created_at')
         .is('deleted_at', null)
         .order('fecha', { ascending: false })
         .order('created_at', { ascending: false });
+
+      if (activeEmpresaId) {
+        cajaQuery = cajaQuery.eq('empresa_id', activeEmpresaId);
+      }
+
+      const { data: cajaData, error: cajaErr } = await cajaQuery;
 
       if (!cajaErr && cajaData) {
         setMovimientosCaja(cajaData as MovimientoCaja[]);
@@ -249,17 +280,28 @@ export default function DashboardPage() {
     }
   };
 
-  const fetchProductsList = async () => {
-    const { data, error } = await supabase
+  const fetchProductsList = async (empIdOverride?: string) => {
+    const activeEmpresaId = empIdOverride || empresaId;
+    let prodQuery = supabase
       .from('products')
       .select('*')
       .is('deleted_at', null)
       .order('name');
 
+    if (activeEmpresaId) {
+      prodQuery = prodQuery.eq('empresa_id', activeEmpresaId);
+    }
+
+    const { data, error } = await prodQuery;
+
     if (!error && data) {
       setProductsList(data as Product[]);
     } else {
-      const { data: fallback } = await supabase.from('products').select('*').order('name');
+      let fallbackProdQuery = supabase.from('products').select('*').order('name');
+      if (activeEmpresaId) {
+        fallbackProdQuery = fallbackProdQuery.eq('empresa_id', activeEmpresaId);
+      }
+      const { data: fallback } = await fallbackProdQuery;
       if (fallback) setProductsList(fallback as Product[]);
     }
   };

@@ -37,10 +37,16 @@ export default function NuevaVentaModal({
   }, [isOpen]);
 
   const fetchClients = async () => {
-    const { data, error } = await supabase
+    let query = supabase
       .from('clients')
       .select('id, full_name, phone')
       .order('full_name', { ascending: true });
+
+    if (empresaId) {
+      query = query.eq('empresa_id', empresaId);
+    }
+
+    const { data, error } = await query;
 
     if (!error && data) {
       setClients(data);
